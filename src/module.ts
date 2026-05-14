@@ -1,129 +1,319 @@
 /**
- * This file contains the plugin template.
+ * Matterbridge Tuya Local Plugin
  *
- * @file module.ts
- * @author Luca Liguori
- * @created 2025-06-15
- * @version 1.3.0
- * @license Apache-2.0
- *
- * Copyright 2025, 2026, 2027 Luca Liguori.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
+ * This plugin provides local control of Tuya devices over Matter protocol.
+ * It communicates directly with Tuya devices on your local network without
+ * requiring cloud connectivity.
  */
 
-import { MatterbridgeDynamicPlatform, MatterbridgeEndpoint, onOffOutlet, PlatformConfig, PlatformMatterbridge } from 'matterbridge';
+import {
+  MatterbridgeDynamicPlatform,
+  MatterbridgeEndpoint,
+  onOffLight,
+  onOffOutlet,
+  PlatformConfig,
+  PlatformMatterbridge,
+  dimmableLight,
+  temperatureSensor,
+} from 'matterbridge';
+
 import { AnsiLogger, LogLevel } from 'matterbridge/logger';
+import { TuyaDevice, TuyaDevicePool } from './tuya/device.ts';
+import { TuyaDeviceConfig, TuyaProtocolVersion } from './tuya/protocol.ts';
+import { discoverTuyaDevices } from './tuya/discovery.ts';
+import { getDeviceMapping, guessCategoryFromDeviceId } from './tuya/deviceMapping.ts';
 
-/**
- * This is the standard interface for Matterbridge plugins.
- * Each plugin should export a default function that follows this signature.
- *
- * @param {PlatformMatterbridge} matterbridge - An instance of MatterBridge.
- * @param {AnsiLogger} log - An instance of AnsiLogger. This is used for logging messages in a format that can be displayed with ANSI color codes and in the frontend.
- * @param {PlatformConfig} config - The platform configuration.
- * @returns {TemplatePlatform} - An instance of the MatterbridgeAccessory or MatterbridgeDynamicPlatform class. This is the main interface for interacting with the Matterbridge system.
- */
-export default function initializePlugin(matterbridge: PlatformMatterbridge, log: AnsiLogger, config: PlatformConfig): TemplatePlatform {
-  return new TemplatePlatform(matterbridge, log, config);
+export interface TuyaPluginConfig extends PlatformConfig {
+  whiteList?: string[];
+  blackList?: string[];
+  autoDiscover?: boolean;
+  autoDiscoverTimeout?: number;
+  debug?: boolean;
+  unregisterOnShutdown?: boolean;
+  devices?: Record<string, TuyaDeviceConfig>[];
 }
 
-// Here we define the TemplatePlatform class, which extends the MatterbridgeDynamicPlatform.
-// If you want to create an Accessory platform plugin, you should extend the MatterbridgeAccessoryPlatform class instead.
+/**
+ * TemplatePlatform - Matterbridge plugin for local Tuya device control
+ */
 export class TemplatePlatform extends MatterbridgeDynamicPlatform {
+  private devicePool: TuyaDevicePool;
+  private tuyaDevices = new Map<string, { device: TuyaDevice; endpoint: MatterbridgeEndpoint }>();
+  private config: TuyaPluginConfig;
+
   constructor(matterbridge: PlatformMatterbridge, log: AnsiLogger, config: PlatformConfig) {
-    // Always call super(matterbridge, log, config)
     super(matterbridge, log, config);
+    this.config = config as TuyaPluginConfig;
+    this.devicePool = new TuyaDevicePool();
 
-    // Verify that Matterbridge is the correct version
-    if (typeof this.verifyMatterbridgeVersion !== 'function' || !this.verifyMatterbridgeVersion('3.4.0')) {
-      throw new Error(
-        `This plugin requires Matterbridge version >= "3.4.0". Please update Matterbridge from ${this.matterbridge.matterbridgeVersion} to the latest version in the frontend."`,
-      );
-    }
+    // Handle device pool events
+    this.devicePool.on('device-connected', (device: TuyaDevice) => {
+      this.log.info(`Device connected: ${device.getInfo().id} (${device.getInfo().name})`);
+    });
 
-    this.log.info(`Initializing Platform...`);
-    // You can initialize your platform here, like setting up initial state or loading configurations.
+    this.devicePool.on('device-disconnected', (device: TuyaDevice) => {
+      this.log.info(`Device disconnected: ${device.getInfo().id}`);
+    });
+
+    this.devicePool.on('device-status-updated', ({ device, status }: any) => {
+      if (this.config.debug) {
+        this.log.debug(`Status updated for ${device.getInfo().id}:`, status);
+      }
+      this.updateMatterEndpoint(device);
+    });
+
+    this.devicePool.on('device-error', ({ device, error }: any) => {
+      this.log.error(`Device error for ${device.getInfo().id}:`, error);
+    });
   }
 
+  /**
+   * Initialize the platform
+   */
   override async onStart(reason?: string): Promise<void> {
     this.log.info(`onStart called with reason: ${reason ?? 'none'}`);
 
-    // Wait for the platform to fully load the select if you use them.
     await this.ready;
 
-    // Clean the selectDevice and selectEntity maps, if you want to reset the select. This is useful when you have an API that sends all the devices and you want to rediscover all of them.
-    await this.clearSelect();
+    // Load manually configured devices
+    if (this.config.devices && Array.isArray(this.config.devices)) {
+      for (const deviceConfig of this.config.devices) {
+        await this.addDevice(deviceConfig as TuyaDeviceConfig);
+      }
+    }
 
-    // Implements your own logic there
-    await this.discoverDevices();
+    // Connect all devices
+    await this.devicePool.connectAll();
   }
 
+  /**
+   * Handle configuration changes
+   */
   override async onConfigure(): Promise<void> {
-    // Always call super.onConfigure()
-    await super.onConfigure();
-
     this.log.info('onConfigure called');
 
-    // Configure all your devices. The persisted attributes need to be updated.
-    for (const device of this.getDevices()) {
-      this.log.info(`Configuring device ${device.deviceName} with id ${device.originalId}`);
-      // You can update the device configuration here, for example:
-      // device.updateConfiguration({ key: 'value' });
+    for (const device of this.devicePool.getAllDevices()) {
+      const info = device.getInfo();
+      this.log.info(`Configured device ${info.id} with name ${info.name}`);
     }
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+  /**
+   * Handle logger level changes
+   */
   override async onChangeLoggerLevel(logLevel: LogLevel): Promise<void> {
     this.log.info(`onChangeLoggerLevel called with: ${logLevel}`);
-    // Change here the logger level of the api you use or of your devices
   }
 
+  /**
+   * Handle platform shutdown
+   */
   override async onShutdown(reason?: string): Promise<void> {
-    // Always call super.onShutdown(reason)
-    await super.onShutdown(reason);
-
     this.log.info(`onShutdown called with reason: ${reason ?? 'none'}`);
-    if (this.config.unregisterOnShutdown) await this.unregisterAllDevices();
+
+    this.devicePool.disconnectAll();
+
+    if (this.config.unregisterOnShutdown) {
+      await this.unregisterAllDevices();
+    }
   }
 
-  private async discoverDevices(): Promise<void> {
-    this.log.info('Discovering devices...');
-    // Implement device discovery logic here.
-    // For example, you might fetch devices from an API.
-    // and register them with the Matterbridge instance.
-
-    // Example: Create and register an outlet device
-    // If you want to create an Accessory platform plugin and your platform extends MatterbridgeAccessoryPlatform,
-    // instead of createDefaultBridgedDeviceBasicInformationClusterServer, call createDefaultBasicInformationClusterServer().
-    const outlet = new MatterbridgeEndpoint(onOffOutlet, { id: 'outlet1' })
-      .createDefaultBridgedDeviceBasicInformationClusterServer('Outlet', 'SN123456', this.matterbridge.aggregatorVendorId, 'Matterbridge', 'Matterbridge Outlet', 10000, '1.0.0')
-      .createDefaultPowerSourceWiredClusterServer()
-      .addRequiredClusterServers()
-      .addCommandHandler('on', (data) => {
-        this.log.info(`Command on called on cluster ${data.cluster}`);
-      })
-      .addCommandHandler('off', (data) => {
-        this.log.info(`Command off called on cluster ${data.cluster}`);
+  /**
+   * Add a Tuya device
+   */
+  private async addDevice(config: TuyaDeviceConfig): Promise<void> {
+    try {
+      const device = new TuyaDevice({
+        ...config,
+        category: guessCategoryFromDeviceId(config.id),
+        name: config.name || `Tuya ${config.id}`,
       });
 
-    // Set the selectDevice for the outlet we created. This is used to link the device with the select in the frontend.
-    this.setSelectDevice('SN123456', 'Outlet');
+      this.devicePool.addDevice(device);
 
-    // Validate the device with the select before registering it.
-    const selected = this.validateDevice(['Outlet', 'SN123456']);
-
-    // Register the device with this Matterbridge Platform.
-    if (selected) await this.registerDevice(outlet);
+      await device.connect();
+      await this.createMatterEndpoint(device);
+    } catch (error) {
+      this.log.error(`Failed to add device ${config.id}:`, error);
+    }
   }
+
+  /**
+   * Create Matter endpoint for Tuya device
+   */
+  private async createMatterEndpoint(tuyaDevice: TuyaDevice): Promise<void> {
+    try {
+      const info = tuyaDevice.getInfo();
+      const mapping = info.category ? getDeviceMapping(info.category) : undefined;
+
+      if (!mapping) {
+        this.log.warn(`No Matter mapping for category: ${info.category}`);
+        return;
+      }
+
+      // Create endpoint based on mapping
+      let endpoint: MatterbridgeEndpoint;
+
+      switch (info.category) {
+        case 'switch':
+        case 'outlet':
+          endpoint = new MatterbridgeEndpoint([mapping.matterDefinitions[0]], {
+            id: info.id,
+          })
+            .createDefaultBridgedDeviceBasicInformationClusterServer(
+              info.name || 'Tuya Device',
+              `SN-${info.id.substring(0, 8)}`,
+              0xfff1,
+              'Matterbridge',
+              mapping.description
+            )
+            .addRequiredClusterServers();
+
+          // Add On/Off command handlers
+          if (endpoint.hasClusterServer('OnOff')) {
+            const cluster = endpoint.getClusterServer('OnOff');
+            if (cluster) {
+              cluster.addCommandHandler('on', () => {
+                tuyaDevice.setDatapoint(1, true).catch((e) => this.log.error('Failed to turn on:', e));
+              });
+              cluster.addCommandHandler('off', () => {
+                tuyaDevice.setDatapoint(1, false).catch((e) => this.log.error('Failed to turn off:', e));
+              });
+            }
+          }
+
+          break;
+
+        case 'light':
+          endpoint = new MatterbridgeEndpoint([mapping.matterDefinitions[0]], {
+            id: info.id,
+          })
+            .createDefaultBridgedDeviceBasicInformationClusterServer(
+              info.name || 'Tuya Light',
+              `SN-${info.id.substring(0, 8)}`,
+              0xfff1,
+              'Matterbridge',
+              mapping.description
+            )
+            .addRequiredClusterServers();
+
+          // Handle light control
+          if (endpoint.hasClusterServer('OnOff')) {
+            const cluster = endpoint.getClusterServer('OnOff');
+            if (cluster) {
+              cluster.addCommandHandler('on', () => {
+                tuyaDevice.setDatapoint(1, true).catch((e) => this.log.error('Failed to turn on:', e));
+              });
+              cluster.addCommandHandler('off', () => {
+                tuyaDevice.setDatapoint(1, false).catch((e) => this.log.error('Failed to turn off:', e));
+              });
+            }
+          }
+
+          if (endpoint.hasClusterServer('LevelControl')) {
+            const cluster = endpoint.getClusterServer('LevelControl');
+            if (cluster) {
+              cluster.addCommandHandler('moveToLevel', ({ level }: any) => {
+                const brightness = Math.round((level / 254) * 255);
+                tuyaDevice.setDatapoint(2, brightness).catch((e) => this.log.error('Failed to set level:', e));
+              });
+            }
+          }
+
+          break;
+
+        case 'temperature':
+          endpoint = new MatterbridgeEndpoint([mapping.matterDefinitions[0]], {
+            id: info.id,
+          })
+            .createDefaultBridgedDeviceBasicInformationClusterServer(
+              info.name || 'Tuya Sensor',
+              `SN-${info.id.substring(0, 8)}`,
+              0xfff1,
+              'Matterbridge',
+              mapping.description
+            )
+            .addRequiredClusterServers();
+
+          break;
+
+        default:
+          endpoint = new MatterbridgeEndpoint([mapping.matterDefinitions[0]], {
+            id: info.id,
+          })
+            .createDefaultBridgedDeviceBasicInformationClusterServer(
+              info.name || 'Tuya Device',
+              `SN-${info.id.substring(0, 8)}`,
+              0xfff1,
+              'Matterbridge',
+              mapping.description
+            )
+            .addRequiredClusterServers();
+      }
+
+      await this.registerDevice(endpoint);
+      this.tuyaDevices.set(info.id, { device: tuyaDevice, endpoint });
+
+      this.log.info(
+        `Registered Matter device: ${info.name} (${info.id}) - Type: ${mapping.description}`
+      );
+    } catch (error) {
+      this.log.error('Failed to create Matter endpoint:', error);
+    }
+  }
+
+  /**
+   * Update Matter endpoint based on device status changes
+   */
+  private updateMatterEndpoint(tuyaDevice: TuyaDevice): void {
+    const info = tuyaDevice.getInfo();
+    const deviceEntry = this.tuyaDevices.get(info.id);
+
+    if (!deviceEntry) {
+      return;
+    }
+
+    const { endpoint } = deviceEntry;
+    const status = tuyaDevice.getStatus();
+
+    try {
+      // Update OnOff cluster
+      if (endpoint.hasClusterServer('OnOff')) {
+        const power = status.dps[1];
+        if (power !== undefined) {
+          endpoint.updateAttribute('OnOff', 'onOff', Boolean(power));
+        }
+      }
+
+      // Update LevelControl cluster
+      if (endpoint.hasClusterServer('LevelControl')) {
+        const brightness = status.dps[2];
+        if (brightness !== undefined) {
+          const level = Math.round((Number(brightness) / 255) * 254);
+          endpoint.updateAttribute('LevelControl', 'currentLevel', level);
+        }
+      }
+
+      // Update TemperatureMeasurement cluster
+      if (endpoint.hasClusterServer('TemperatureMeasurement')) {
+        const temp = status.dps[1];
+        if (temp !== undefined) {
+          endpoint.updateAttribute('TemperatureMeasurement', 'measuredValue', Number(temp));
+        }
+      }
+    } catch (error) {
+      this.log.error(`Failed to update endpoint for ${info.id}:`, error);
+    }
+  }
+}
+
+/**
+ * Plugin initialization
+ */
+export default function initializePlugin(
+  matterbridge: PlatformMatterbridge,
+  log: AnsiLogger,
+  config: PlatformConfig
+) {
+  return new TemplatePlatform(matterbridge, log, config);
 }
