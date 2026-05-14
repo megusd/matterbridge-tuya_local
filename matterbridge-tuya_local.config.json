@@ -1,5 +1,5 @@
 {
-  "name": "matterbridge-plugin-template",
+  "name": "matterbridge-tuya_local",
   "type": "DynamicPlatform",
   "whiteList": [],
   "blackList": [],

@@ -1,6 +1,6 @@
 {
-  "title": "Matterbridge test plugin",
-  "description": "matterbridge-test v. 1.0.0 by https://github.com/Luligu",
+  "title": "Matterbridge Tuya Local plugin",
+  "description": "matterbridge-tuya_local v. 1.0.0 by https://github.com/Luligu",
   "type": "object",
   "properties": {
     "name": {

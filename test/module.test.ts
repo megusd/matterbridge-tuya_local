@@ -46,7 +46,7 @@ const mockMatterbridge: PlatformMatterbridge = {
 } as unknown as PlatformMatterbridge;
 
 const mockConfig: PlatformConfig = {
-  name: 'matterbridge-plugin-template',
+  name: 'matterbridge-tuya_local',
   type: 'DynamicPlatform',
   version: '1.0.0',
   whiteList: [],
@@ -57,7 +57,7 @@ const mockConfig: PlatformConfig = {
 
 const loggerLogSpy = jest.spyOn(AnsiLogger.prototype, 'log').mockImplementation((level: string, message: string, ...parameters: any[]) => {});
 
-describe('Matterbridge Plugin Template', () => {
+describe('Matterbridge Tuya Local Plugin', () => {
   let instance: TemplatePlatform;
 
   beforeEach(() => {

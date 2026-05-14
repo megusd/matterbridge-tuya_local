@@ -1,17 +1,17 @@
 {
-  "name": "matterbridge-plugin-template",
+  "name": "matterbridge-tuya_local",
   "version": "1.0.21",
-  "description": "Matterbridge Template Plugin",
+  "description": "Matterbridge Tuya Local Plugin",
   "author": "https://github.com/Luligu",
   "license": "Apache-2.0",
-  "homepage": "https://www.npmjs.com/package/matterbridge-plugin-template",
+  "homepage": "https://www.npmjs.com/package/matterbridge-tuya_local",
   "private": true,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Luligu/matterbridge-plugin-template.git"
+    "url": "git+https://github.com/Luligu/matterbridge-tuya_local.git"
   },
   "bugs": {
-    "url": "https://github.com/Luligu/matterbridge-plugin-template/issues"
+    "url": "https://github.com/Luligu/matterbridge-tuya_local/issues"
   },
   "funding": {
     "type": "buymeacoffee",
